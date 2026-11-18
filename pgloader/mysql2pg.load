@@ -1,0 +1,95 @@
+/* ============================================================
+ * mysql2pg.load —— pgloader 迁移描述文件
+ *
+ * 用法:
+ *   pgloader --dry-run --verbose mysql2pg.load   # 先空跑，只连库不写数据
+ *   pgloader --verbose --with "include drop" mysql2pg.load
+ *   pgloader --verbose mysql2pg.load             # 目标表已存在时增量追加
+ *
+ * 重要: 本文件默认**不含** include drop，避免误清目标库。
+ *       需要「先删后建」的全量重灌时，用命令行 --with "include drop" 显式加。
+ *
+ * 密码里有 @ : / ? # 等字符时，必须做 URL 编码（%40 %3A %2F %3F %23）。
+ * ============================================================ */
+
+LOAD DATABASE
+     FROM      mysql://migrator:CHANGE_ME@127.0.0.1:3306/appdb
+     INTO      postgresql://postgres:CHANGE_ME@127.0.0.1:5432/appdb
+
+ WITH create tables,
+      create indexes,
+      reset sequences,
+      foreign keys,
+      /* 并发度：workers 决定表级并行，concurrency 是同一张表的并行读取线程数。
+         磁盘型负载建议 workers=CPU核数，concurrency=1。 */
+      workers = 8,
+      concurrency = 1,
+      multiple readers per thread,
+      rows per range = 50000,
+      batch rows = 10000,
+      prefetch rows = 10000,
+      max parallel create index = 2,
+      /* 索引名冲突: MySQL 索引名表内唯一，PG 是 schema 内全局唯一。
+         不要开 preserve index names，否则同名索引会直接报错。 */
+
+ SET MySQL PARAMETERS
+      net_read_timeout  = '600',
+      net_write_timeout = '600',
+      /* 把会话时区固定为 UTC，TIMESTAMP 转 timestamptz 才不会整体偏移 */
+      time_zone         = '+00:00'
+
+ SET PostgreSQL PARAMETERS
+      maintenance_work_mem to '512MB',
+      work_mem             to '64MB',
+      /* 迁移期间关同步提交，明显提速；加载结束会自动恢复会话级设置，
+         但这是会话级参数，不影响其他连接 */
+      synchronous_commit   to 'off'
+
+ CAST
+      /* ---------- 时间类型 ----------
+         DATETIME 本身不带时区，直接映射为 timestamp（naive）最忠实，
+         不做任何时区换算，避免整体平移。
+         TIMESTAMP 在 MySQL 里是 UTC 存储 + 会话时区展示，
+         配合上面 time_zone='+00:00' 映射为 timestamptz 才正确。 */
+      type datetime  to timestamp  drop default drop not null using zero-dates-to-null,
+      type timestamp to timestamptz drop default drop not null using zero-dates-to-null,
+      type date      to date       drop default drop not null using zero-dates-to-null,
+      type year      to smallint,
+
+      /* ---------- 整数 ----------
+         PG 没有 unsigned。按位宽上提一级，但 bigint unsigned 最大 2^64-1
+         超出 bigint 上限，必须用 numeric(20)，否则静默溢出。 */
+      type tinyint  unsigned to smallint,
+      type smallint unsigned to integer,
+      type int      unsigned to bigint,
+      type bigint   unsigned to numeric,
+
+      /* ---------- 二进制 ----------
+         PG 的 bytea 一律用 hex 格式，语义上对应 MySQL 的 BLOB 家族 */
+      type binary      to bytea,
+      type varbinary   to bytea,
+      type tinyblob    to bytea,
+      type blob        to bytea,
+      type mediumblob  to bytea,
+      type longblob    to bytea,
+
+      /* ---------- JSON ----------
+         jsonb 会去重键、不保留原始格式与键顺序；有应用依赖原文的列请改成
+         type json to json，
+         jsonb 才能建 GIN 索引、支持 @> 包含查询，绝大多数场景更合适。 */
+      type json to jsonb,
+
+      /* ---------- 枚举 ----------
+         默认行为：pgloader 会为每个 ENUM 建一个 PG 原生 TYPE。
+         这很"正确"但很痛：以后加枚举值要 ALTER TYPE ADD VALUE，且不能在事务里做。
+         如果业务枚举会变，取消下面这行注释，统一转成 text + CHECK 约束。 */
+      -- type enum to text,
+
+      /* ---------- SET ----------
+         PG 没有 SET 类型，转成 text（原样保留 'a,b'）或 text[]。
+         转 text 最安全，应用不用改。 */
+      type set to text
+
+ ALTER SCHEMA 'appdb' RENAME TO 'public'
+
+;

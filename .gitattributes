@@ -1,0 +1,9 @@
+# 本仓库全是 shell / SQL / pgloader 脚本，统一强制 LF
+# 否则 core.autocrlf=true 的 Windows 检出会写入 CRLF，
+# 导致 bash 报 "\r: command not found"、psql 报语法错误
+* text=auto eol=lf
+
+*.sh    text eol=lf
+*.sql   text eol=lf
+*.load  text eol=lf
+*.md    text eol=lf

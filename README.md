@@ -1,0 +1,197 @@
+# MySQL → PostgreSQL 迁移工具包
+
+一套**可直接执行、可校验、可回滚**的迁移流程。默认按"停机窗口切换"设计，适用于 **1GB ~ 500GB** 的业务库。
+
+> 如果业务不能停机，走 CDC 增量同步，见 `docs/回滚与验收.md` 第五节。
+
+---
+
+## 目录结构
+
+```
+mysql2pg/
+├── README.md                       ← 你在这里
+├── scripts/
+│   ├── 00_env.sh                   唯一要改的文件（连接信息）
+│   ├── 01_assess.sh                ① 源库体检 → 出报告 + 各类清单
+│   ├── 02_dump.sh                  ② 全量备份（+ 可选分表 TSV）
+│   ├── 03_load.sh                  ③ pgloader 加载（含 --dry-run）
+│   ├── 04_fix.sh / 04_fix.sql      ④ 加载后修正（序列/NOT NULL/触发器）
+│   ├── 05_verify.sh                ⑤ 双向数据校验
+│   └── 06_cutover.sh               ⑥ 割接门禁
+├── pgloader/
+│   └── mysql2pg.load               类型映射与并发参数
+├── docs/
+│   ├── 差异对照表.md                类型/语法/行为差异 + 报错速查
+│   └── 回滚与验收.md                时间轴/验收指标/回滚预案
+└── work/                           运行时生成
+    ├── dump/                       备份文件
+    ├── out/                        报告与清单
+    └── log/                        各步骤日志
+```
+
+---
+
+## 快速开始
+
+### 0. 前置
+
+```bash
+# 客户端（在能同时连通 MySQL 和 PG 的机器上，一般是跳板机）
+mysql --version        # 建议与服务端大版本一致
+psql --version         # 12+
+pgloader --version     # 3.6.x
+
+# Debian/Ubuntu
+apt-get install -y mysql-client postgresql-client pgloader
+```
+
+> **Windows 用户**：脚本是 bash + mysql/psql 客户端。请在 WSL、Git Bash（需自行装 mysql/psql）或 Linux 跳板机上跑。生产迁移**强烈建议**在 Linux 跳板机执行，避免 GBK/UTF-8 编码问题。
+
+### 1. 配置连接
+
+```bash
+cd mysql2pg/scripts
+cp 00_env.sh 00_env.local.sh
+vim 00_env.local.sh          # 只需改最上面两个区块
+```
+
+### 2. 依次执行
+
+```bash
+chmod +x *.sh
+
+./01_assess.sh               # ① 体检 —— 先看报告，把"阻断级问题"全部关掉再往下走
+./02_dump.sh                 # ② 备份（出事先能回原点）
+./03_load.sh --dry-run       # ③ 空跑，只验证连接和转换规则
+./03_load.sh --fresh         # ③ 正式加载（首次/重灌用 --fresh）
+./04_fix.sh                  # ④ 序列修正 + NOT NULL 还原 + 触发器
+./05_verify.sh               # ⑤ 校验，必须 0 张异常
+./06_cutover.sh              # ⑥ 割接前的最后一道门禁
+```
+
+每一步都会把输出同时打到屏幕和 `work/log/`。**不要跳过 ①**，跳过等于把事故留到割接当天。
+
+### 3. 最小验证（正式迁移前必做）
+
+```bash
+# 序列对不对：随便找个带自增的表，插一条看有没有主键冲突
+psql -c "INSERT INTO <table> DEFAULT VALUES RETURNING id;"
+
+# 时区对不对：写入一条带时间的记录，两端比对
+# 大小写对不对：用 'Admin' 去查 'admin'，确认符合业务预期
+```
+
+---
+
+## 三条技术路径，怎么选
+
+| 路径 | 适用 | 优点 | 缺点 |
+|---|---|---|---|
+| **A. pgloader 直连**（默认） | schema 不复杂、无大量存储过程 | 一条命令搞定，自动建表/索引/外键 | 视图/触发器/存储过程**完全不迁**；报错信息不友好；项目维护活跃度低 |
+| **B. DDL 手写 + `02_dump.sh --tsv` + COPY** | schema 复杂、要精细控制、要保留注释和分区 | 完全可控，出错能定位到行 | 工作量大，需要人写 DDL |
+| **C. 托管服务**（阿里云 DTS / AWS DMS / 腾讯云 DTS） | 有预算、要求不停机、含增量 | 全量+增量一体，有可视化监控 | 收费；跨云/自建机房可能不适用 |
+
+**实践建议**：先跑 A，把 `04_fix.sql` 的 WARNING 和 `05_verify.sh` 的差异清单当成"还需要手工补什么"的待办列表，再决定要不要转 B。
+
+> pgloader 自 2021 年后基本停更（原作者过世，社区维护）。功能稳定但**不要指望它修 bug**，卡住就转 B 或 C。
+
+---
+
+## PG 侧准备（别漏，会白跑一次）
+
+```bash
+# 1. 建库（注意编码必须是 UTF8，排序规则影响大小写/中文排序）
+createuser -P migrator
+createdb -O migrator -E UTF8 -T template0 --locale=C.UTF-8 appdb
+
+# 2. 认证（pg_hba.conf，放行迁移机和应用服务器网段）
+#    host  appdb  migrator  10.0.0.0/24  scram-sha-256
+
+# 3. PG 15+ 特殊：public schema 默认不再允许普通用户建表
+psql -d appdb -c "GRANT CREATE, USAGE ON SCHEMA public TO migrator;"
+
+# 4. 迁移期间提速（会话级，用完即弃；也可以直接改库级）
+psql -d appdb <<'SQL'
+ALTER DATABASE appdb SET maintenance_work_mem = '1GB';
+ALTER DATABASE appdb SET work_mem = '64MB';
+ALTER DATABASE appdb SET max_wal_size = '8GB';
+ALTER DATABASE appdb SET synchronous_commit = 'off';   -- 迁完记得改回 on
+SQL
+
+# 5. 迁完要改回来
+# ALTER DATABASE appdb SET synchronous_commit = 'on';
+```
+
+---
+
+## 两个必踩的坑，提前处理
+
+### 坑 1：MySQL 8.0 的认证插件
+
+MySQL 8.0 默认 `caching_sha2_password`，老版本 `libmysqlclient`（pgloader 依赖它）连不上，报
+`Plugin caching_sha2_password could not be loaded`。
+
+```sql
+-- 迁移专用账号，临时改用 mysql_native_password
+CREATE USER 'migrator'@'%' IDENTIFIED WITH mysql_native_password BY 'xxx';
+GRANT SELECT, SHOW VIEW, TRIGGER, LOCK TABLES, PROCESS, RELOAD
+  ON appdb.* TO 'migrator'@'%';
+FLUSH PRIVILEGES;
+```
+
+> MySQL 8.4 起 `mysql_native_password` 默认关闭，需要 `--mysql-native-password=ON` 启动才可用。
+> 更干净的做法：升级 pgloader 到链接 MySQL 8.0 client 的版本，或用路径 B/C。
+
+### 坑 2：序列没对齐 → 上线第一批写就冲突
+
+pgloader 会建序列，但**不保证推进到 max(id)**。表现为上线后随机报
+`duplicate key value violates unique constraint`。
+
+`04_fix.sql` 第 2 节专门修这个，跑完必须确认"序列落后检查 = 0 行"。
+**这条是迁移后第一大事故来源，不要省。**
+
+---
+
+## 常见问题
+
+**Q: 跑完 `03_load.sh` 报 `duplicate key`，但源库没重复数据？**
+目标表已有数据且没 drop。用 `./03_load.sh --fresh`。
+
+**Q: 报 `invalid input syntax for type timestamp: "0000-00-00"`**
+CAST 规则没生效，或用了路径 B 的 COPY。检查 `mysql2pg.runtime.load` 里 `zero-dates-to-null` 是否存在；路径 B 需先清洗数据。
+
+**Q: 时间整体差了 8 小时？**
+`DATETIME` 不该转 `timestamptz`。改 `mysql2pg.load`：`type datetime to timestamp`（不带 tz），并在 MySQL 会话固定 `time_zone='+00:00'`。
+
+**Q: 中文变成乱码 `???`？**
+`mysqldump` / `mysql` 都要加 `--default-character-set=utf8mb4`，PG 侧 `PGCLIENTENCODING=UTF8`（脚本已内置）。
+
+**Q: 表名变成全小写了？**
+pgloader 默认折叠标识符。MySQL 里如果有 `CamelCase` 表名，要么统一改成 snake_case（推荐），要么在 load 文件里加 `quote identifiers`（之后所有 SQL 都必须带双引号）。
+
+**Q: 视图/存储过程呢？**
+不会自动迁移。`01_assess.sh` 第 6 节会列出数量和清单，需要逐条重写。这是迁移里最花人力的部分，提前评估。
+
+**Q: `05_verify.sh` 报 SUM_DIFF 但行数一致？**
+多半是 `DECIMAL` 精度或 `FLOAT` 参与求和。浮点列不参与校验（脚本已排除），如果小数列报差异，检查目标列精度是否被降级。
+
+---
+
+## 不要做的事
+
+- ❌ 跳过 `01_assess.sh` 直接加载 —— 无主键表、零日期、MyISAM 会在割接当天暴露
+- ❌ 用"经验值"承诺停机窗口 —— 必须演练两次取实测值
+- ❌ 只验证数据一致就宣布成功 —— 业务回归才是验收线
+- ❌ 割接前不验证回滚路径 —— 回滚演练最容易被跳过，也最容易失败
+- ❌ 迁移后忘记 `synchronous_commit=off` 改回 `on` —— 宕机会丢数据
+- ❌ 在 MySQL 上直接 `TRUNCATE` 或下线 —— 至少保留 7 天只读实例
+
+---
+
+## 参考
+
+- pgloader 文档：https://pgloader.readthedocs.io/
+- PG 类型转换：https://www.postgresql.org/docs/current/datatype.html
+- 行为差异详解：`docs/差异对照表.md`
+- 时间轴与回滚：`docs/回滚与验收.md`
