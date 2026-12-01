@@ -53,8 +53,10 @@ apt-get install -y mysql-client postgresql-client pgloader
 ```bash
 cd mysql2pg/scripts
 cp 00_env.sh 00_env.local.sh
-vim 00_env.local.sh          # 只需改最上面两个区块
+vim 00_env.local.sh          # 只需改最上面两个区块的连接信息
 ```
+
+`00_env.local.sh` 已在 `.gitignore` 中，可以放心写真实密码；`00_env.sh` 是纳入版本管理的默认值模板，不要往里填密码。
 
 ### 2. 依次执行
 
@@ -154,6 +156,19 @@ pgloader 会建序列，但**不保证推进到 max(id)**。表现为上线后�
 ---
 
 ## 常见问题
+
+**Q: 跑脚本直接 `Segmentation fault`，一行日志都没有？**
+bash 被栈溢出打死，不是环境问题。历史上出现过一次：`00_env.local.sh` 由 `00_env.sh` 拷贝而来，两份文件末尾都有"加载本地覆盖"的逻辑，于是 `00_env.local.sh` source 自己，无限递归到栈耗尽。
+现已用哨兵变量 `_M2P_ENV_LOADED` 修掉。如果你的版本还报这个错，检查 `00_env.sh` 末尾是否有这段：
+
+```bash
+if [[ -z "${_M2P_ENV_LOADED:-}" ]]; then
+  _M2P_ENV_LOADED=1
+  ...
+fi
+```
+
+诊断特征：`dmesg` 里是 `bash[pid]: segfault at <栈地址> ... error 6`，且故障地址贴着 `sp`。`error 6` 表示"向不存在的页面写"，等同栈溢出。
 
 **Q: 跑完 `03_load.sh` 报 `duplicate key`，但源库没重复数据？**
 目标表已有数据且没 drop。用 `./03_load.sh --fresh`。

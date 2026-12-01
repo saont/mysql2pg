@@ -3,3 +3,6 @@ work/
 *.sql.gz
 *.log
 .my.cnf
+
+# 本地连接配置（含真实密码），绝不能提交
+00_env.local.sh

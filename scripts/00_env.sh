@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # ============================================================
-# 00_env.sh —— 唯一需要你修改的文件
+# 00_env.sh —— 默认值 + 公共函数（此文件纳入版本管理，不要写真实密码）
 # 用法: cp 00_env.sh 00_env.local.sh && vim 00_env.local.sh
-#       然后其余脚本会自动 source 00_env.local.sh（若存在）
+#       只需在 00_env.local.sh 里写要覆盖的变量，例如 SRC_HOST/SRC_PASS
+#       00_env.local.sh 已在 .gitignore 中，不会被提交
 # ============================================================
 set -euo pipefail
 
@@ -79,8 +80,14 @@ require_bin() {
   done
 }
 
-# 加载本地覆盖
-if [[ -f "$(dirname "${BASH_SOURCE[0]}")/00_env.local.sh" ]]; then
-  # shellcheck disable=SC1091
-  source "$(dirname "${BASH_SOURCE[0]}")/00_env.local.sh"
+# ---------- 加载本地覆盖 ----------
+# 哨兵变量不能省：
+# 00_env.local.sh 通常由本文件 cp 而来，它末尾也会执行到这一段。
+# 若不加哨兵，就会 source 自己 → 无限递归 → 栈溢出 → bash 段错误(error 6)。
+if [[ -z "${_M2P_ENV_LOADED:-}" ]]; then
+  _M2P_ENV_LOADED=1
+  if [[ -f "${_ENV_DIR}/00_env.local.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "${_ENV_DIR}/00_env.local.sh"
+  fi
 fi

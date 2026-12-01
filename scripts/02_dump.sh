@@ -12,7 +12,7 @@
 # ============================================================
 set -euo pipefail
 cd "$(dirname "$0")"
-if [[ -f ./00_env.local.sh ]]; then source ./00_env.local.sh; else source ./00_env.sh; fi
+source ./00_env.sh
 require_bin mysql mysqldump
 
 TSV=0
