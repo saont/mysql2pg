@@ -23,21 +23,33 @@ mkdir -p "$DUMP"
 
 banner "导出源库 $SRC_DB"
 
-# ---------- 探测版本，决定 mysqldump 参数 ----------
+# ---------- 探测客户端能力，决定 mysqldump 参数 ----------
+# 关键：参数是否存在取决于 **客户端**，不是服务端。
+# Debian/Ubuntu 的 default-mysql-client 装的是 MariaDB 客户端，
+# 它没有 --set-gtid-purged，硬传会直接报 unknown option 退出。
 VER=$("${MYSQL[@]}" -N -B -e "SELECT VERSION()")
-say_ver="MySQL 服务端: ${VER}"
-echo "$say_ver"
+echo "MySQL 服务端 : ${VER}"
+mysqldump --version 2>&1 | head -1 | sed 's/^/dump 客户端  : /'
+
+has_opt() { mysqldump --help 2>/dev/null | grep -q -- "  --$1"; }
 
 EXTRA=()
-if [[ "$VER" == *MariaDB* ]]; then
-  echo "检测到 MariaDB：不使用 GTID 相关参数"
-else
-  # MySQL 5.6+ 才有 GTID 选项；不加会把 GTID 写入 dump 导致目标端报错
+if has_opt set-gtid-purged; then
+  # 不加会把 GTID 写进 dump，目标端回滚时可能报错
   EXTRA+=(--set-gtid-purged=OFF)
-  # mysqldump 8.0 客户端连接 5.7 服务端时需要关掉列统计查询
-  if mysqldump --version | grep -q 'Distrib 8\.'; then
-    EXTRA+=(--column-statistics=0)
-  fi
+else
+  echo "  [跳过] 客户端不支持 --set-gtid-purged（MariaDB 客户端属正常）"
+fi
+
+if has_opt column-statistics; then
+  # 8.0 客户端连 5.7 服务端时会去查 column_statistics 表，5.7 没有该表
+  EXTRA+=(--column-statistics=0)
+fi
+
+if has_opt no-tablespaces; then
+  EXTRA+=(--no-tablespaces)
+else
+  echo "  [跳过] 客户端不支持 --no-tablespaces（老版本属正常）"
 fi
 
 # ---------- 完整逻辑备份（DDL + 数据 + 例程）----------
@@ -49,7 +61,6 @@ FULL="$DUMP/${SRC_DB}_full_$(date +%Y%m%d_%H%M%S).sql.gz"
   --quick --skip-lock-tables \
   --default-character-set=utf8mb4 \
   --hex-blob \
-  --no-tablespaces \
   --routines --triggers --events \
   --tz-utc \
   ${EXTRA[@]+"${EXTRA[@]}"} \
