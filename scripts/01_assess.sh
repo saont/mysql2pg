@@ -14,6 +14,9 @@
 #   out/zero_dates.tsv           零日期分布（PG 直接报错）
 #   out/zd_candidates.tsv        全部日期列及所属表体积（分档依据）
 #   out/zero_dates_big.sql       大表的零日期检查 SQL（未自动执行）
+#   out/tinyint1_columns.tsv     tinyint(1) 列清单（pgloader 会转 boolean）
+#   out/check_tinyint1.sql       逐列校验是否存在 0/1 之外的值
+#   out/tinyint1_cast.txt        非布尔列的 CAST 覆盖片段，按需粘进 load 文件
 #   out/var_columns.tsv          变长字符列（varchar 超长会截断/报错）
 #   out/generated_on_update_triggers.sql  可直接执行的触发器补丁
 # ============================================================
@@ -212,6 +215,41 @@ else
     say "              < $OUTDIR/zero_dates_big.sql | awk -F'\t' '\$2+0>0'"
     say "          或重跑本脚本加 --deep（全量扫，慢）"
   fi
+fi
+
+# 4.6 tinyint(1) —— pgloader 会把它当布尔
+#
+# pgloader 默认规则里有 `type tinyint to boolean when (= 1 precision)`，
+# 即 tinyint(1) 一律转 boolean。但 MySQL 里 tinyint(1) 既可能是布尔，
+# 也可能是状态/类型（0/1/2/3），后者会让加载直接报
+# invalid input syntax for type boolean。
+# 这里只出清单和校验 SQL，不自动扫 —— 又是每列一次全表扫描，理由同上。
+say ""
+say "---- tinyint(1) 布尔映射 ----"
+say "说明: pgloader 把 tinyint(1) 转成 boolean，只容得下 0/1；"
+say "      若该列实际有 0/1/2/3（状态、类型），加载会失败，需显式 CAST 成 smallint。"
+qc "SELECT table_name, column_name
+    FROM information_schema.columns
+    WHERE table_schema='$SRC_DB'
+      AND data_type='tinyint' AND column_type LIKE 'tinyint(1)%'
+    ORDER BY table_name, ordinal_position" > "$OUTDIR/tinyint1_columns.tsv"
+n_t1=$(wc -l < "$OUTDIR/tinyint1_columns.tsv" | tr -d ' ')
+
+if [[ "$n_t1" -eq 0 ]]; then
+  say "      [OK] 无 tinyint(1) 列，不存在布尔误判"
+else
+  say "      发现 $n_t1 个 tinyint(1) 列: out/tinyint1_columns.tsv"
+  awk -F'\t' '{printf "SELECT \047%s.%s\047 AS col, SUM(CASE WHEN `%s` NOT IN (0,1) THEN 1 ELSE 0 END) AS bad, MAX(`%s`) AS mx FROM `%s`;\n", $1, $2, $2, $2, $1}' \
+    "$OUTDIR/tinyint1_columns.tsv" > "$OUTDIR/check_tinyint1.sql"
+  # 逗号只在条目之间，末条不带 —— 粘到 CAST 段末尾时不会留下多余逗号
+  awk -F'\t' '{a[n++] = $1 "." $2}
+    END { for (i = 0; i < n; i++) printf "%s      column %s to smallint", (i ? ",\n" : "\n"), a[i]; print "" }' \
+    "$OUTDIR/tinyint1_columns.tsv" > "$OUTDIR/tinyint1_cast.txt"
+  say "      逐列校验 SQL: out/check_tinyint1.sql（bad > 0 的列不能转 boolean）"
+  say "        mysql --defaults-extra-file=$MYCNF -N -B $SRC_DB \\"
+  say "          < $OUTDIR/check_tinyint1.sql | awk -F'\t' '\$2+0>0'"
+  say "      确认非布尔的列后，把 out/tinyint1_cast.txt 里对应行粘到"
+  say "      pgloader/mysql2pg.load 的 CAST 段（自定义规则优先于默认规则）"
 fi
 
 say ""

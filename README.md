@@ -174,6 +174,12 @@ psql -c "INSERT INTO <table> DEFAULT VALUES RETURNING id;"
 
 **实践建议**：先跑 A，把 `04_fix.sql` 的 WARNING 和 `05_verify.sh` 的差异清单当成"还需要手工补什么"的待办列表，再决定要不要转 B。
 
+> **如果应用本身支持 PostgreSQL（Cloudreve v4、多数 Go/GORM 项目都属于这类），优先让应用自己建表。**
+> 把库指到空的 PG 上启动一次，让它的 migration 跑完，再用 `pgloader --with "data only"`
+> 只灌数据。这样 `bool`/`jsonb`/`timestamptz`/枚举这些类型由应用自己定义，不用靠 pgloader 猜；
+> 代价是要手工对齐列名和类型，个别列加 `column t.c to <应用类型>` 覆盖。
+> 路径 A 的 pgloader 建表适合"应用没有 PG 迁移脚本、也没人维护 schema"的情况。
+
 > pgloader 自 2021 年后基本停更（原作者过世，社区维护）。功能稳定但**不要指望它修 bug**，卡住就转 B 或 C。
 
 ---
@@ -248,7 +254,7 @@ FLUSH PRIVILEGES;
 
 ---
 
-## 两个必踩的坑，提前处理
+## 三个必踩的坑，提前处理
 
 ### 坑 1：MySQL 8.0 的认证插件
 
@@ -273,6 +279,40 @@ pgloader 会建序列，但**不保证推进到 max(id)**。表现为上线后�
 
 `04_fix.sql` 第 2 节专门修这个，跑完必须确认"序列落后检查 = 0 行"。
 **这条是迁移后第一大事故来源，不要省。**
+
+### 坑 3：tinyint(1) 被判成布尔
+
+pgloader 的默认规则里有这一条：
+
+```
+type tinyint to boolean when (= 1 precision) using tinyint-to-boolean
+```
+
+也就是说 **`tinyint(1)` 一律转成 PG 的 `boolean`**。而 MySQL 生态里 `tinyint(1)`
+既用来存布尔（`is_admin`、`deleted`），也常被拿来存状态码（`status` 存 0/1/2/3）。
+后者会在加载时报 `invalid input syntax for type boolean`，或者丢掉前导位。
+
+`01_assess.sh` 现在会扫出所有 `tinyint(1)` 列并生成两个文件：
+
+```bash
+# 逐个列检查是否存在 0/1 之外的值（bad > 0 的列不能当布尔）
+mysql --defaults-extra-file=work/.my.cnf -N -B <库名> \
+  < work/out/check_tinyint1.sql | awk -F'\t' '$2+0>0'
+
+# 确认不是布尔的列，把对应行粘进 pgloader/mysql2pg.load 的 CAST 段末尾
+cat work/out/tinyint1_cast.txt
+```
+
+```text
+CAST
+     type datetime to timestamp ...,
+     type json to jsonb,
+     type set to text,
+     column tasks.status to smallint,
+     column nodes.type to smallint
+```
+
+自定义规则**优先于**默认规则匹配，所以写在这里就覆盖掉了 `boolean` 判定。
 
 ---
 
