@@ -139,11 +139,34 @@ else
   say "[OK] 全部 InnoDB，可用一致性快照"
 fi
 
-# 4.3 表字符集非 utf8mb4
+# 4.3 表字符集与排序规则
+#
+# 只看服务端的 character_set_server 会被带偏：它只是默认值，表上通常另写了
+# COLLATE（GORM/建表脚本一般显式指定 utf8mb4）。真正影响行为的是表这一级。
+say ""
+say "---- 字符集与排序规则（表级实际值）----"
+qc "SELECT table_collation, COUNT(*) FROM information_schema.tables
+    WHERE table_schema='$SRC_DB' AND table_type='BASE TABLE'
+    GROUP BY table_collation ORDER BY 2 DESC" \
+  | awk -F'\t' '{printf "      %-26s %3s 张表\n", $1, $2}' | tee -a "$R"
+
 n_cs=$(qc "SELECT COUNT(*) FROM information_schema.tables
            WHERE table_schema='$SRC_DB' AND table_type='BASE TABLE'
              AND table_collation NOT LIKE 'utf8mb4%'")
-say "非 utf8mb4 排序规则的表: $n_cs 张（>0 时注意中文/emoji 在 PG 侧长度与比较行为差异）"
+if [[ "${n_cs:-0}" -gt 0 ]]; then
+  say "      [!] $n_cs 张表不是 utf8mb4：utf8mb3 存不了 emoji，迁到 PG 后列宽语义也会变"
+else
+  say "      [OK] 全部 utf8mb4，中文/emoji 无截断风险"
+fi
+# _ci = case insensitive，_ai = accent insensitive。PG 的 text 比较是二进制精确比较，
+# 这两者在 PG 里都不成立 —— 唯一约束和等值查询的行为会变，必须提前确认。
+if qc "SELECT table_collation FROM information_schema.tables
+       WHERE table_schema='$SRC_DB' AND table_type='BASE TABLE'
+       LIMIT 1" | grep -qE '_(ci|ai_ci)$'; then
+  say "      [!] 排序规则是 _ci/_ai_ci（大小写、重音不敏感），PG 的 text 比较是敏感的："
+  say "          WHERE email='A@B.com' 在 MySQL 能命中 a@b.com，在 PG 命中不了。"
+  say "          对策：对这类列建 lower() 唯一索引，或启用 citext 扩展改列类型。"
+fi
 
 # 4.4 分区表
 n_part=$(qc "SELECT COUNT(DISTINCT table_name) FROM information_schema.partitions
