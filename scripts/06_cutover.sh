@@ -11,6 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 source ./00_env.sh
+preflight both
 
 R="$OUTDIR/cutover_record.txt"
 : > "$R"

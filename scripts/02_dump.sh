@@ -14,6 +14,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 source ./00_env.sh
 require_bin mysql mysqldump
+preflight mysql
 
 TSV=0
 [[ "${1:-}" == "--tsv" ]] && TSV=1

@@ -19,6 +19,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 source ./00_env.sh
 require_bin mysql psql awk
+preflight both
 
 SAMPLE=0
 [[ "${1:-}" == "--sample" ]] && SAMPLE=1

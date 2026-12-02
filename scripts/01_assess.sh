@@ -15,6 +15,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 source ./00_env.sh
 require_bin mysql mysqldump
+preflight mysql
 
 R="$OUTDIR/assess_report.txt"
 : > "$R"

@@ -147,6 +147,49 @@ SQL
 
 ---
 
+## 账号与授权（1045 的第一嫌疑）
+
+MySQL 的账号是 `'用户'@'来源主机'`，两者必须**同时**匹配。报
+
+```
+ERROR 1045 (28000): Access denied for user 'migrator'@'172.18.0.1' (using password: YES)
+```
+
+时先看后半段那个 IP —— 它是**服务端看到的来源地址**，不是你 `SRC_HOST` 里填的地址。最常见的错配：
+
+| 你的直觉 | 服务端实际看到 | 原因 |
+|---|---|---|
+| `127.0.0.1` / `localhost` | `172.18.0.1`（Docker 网桥网关） | MySQL 跑在容器里，端口映射后来源被 SNAT 成网关 |
+| `localhost` | `10.0.0.5`（跳板机内网 IP） | 客户端与服务端不在同一台机器 |
+| `172.17.x.x` | `172.18.0.1` | 机器上有多个 Docker 网络，连的不是你以为的那个 |
+
+登录管理员账号核对：
+
+```sql
+SELECT user, host, plugin FROM mysql.user WHERE user='migrator';
+-- 只有 localhost/127.0.0.1 而没有 '%' 或实际来源 IP → 必然 1045
+SHOW GRANTS FOR 'migrator'@'%';
+```
+
+迁移账号按下面这套授权就够（覆盖 `01_assess` 的 `processlist`、`06_cutover` 的
+`SHOW MASTER STATUS`、`02_dump --single-transaction --routines --triggers --events`）：
+
+```sql
+CREATE USER 'migrator'@'%' IDENTIFIED WITH mysql_native_password BY '<密码>';
+GRANT SELECT, SHOW VIEW, TRIGGER, EVENT, LOCK TABLES, PROCESS, RELOAD,
+      REPLICATION CLIENT ON `appdb`.* TO 'migrator'@'%';
+FLUSH PRIVILEGES;
+```
+
+- `PROCESS`：`information_schema.processlist`，割接前确认没有活跃写入
+- `RELOAD`：MySQL 8.0.21+ 的 `mysqldump --single-transaction` 会用到
+- `REPLICATION CLIENT`：`SHOW MASTER STATUS`，记录 binlog 位点用于后续增量
+- 都**只给到 `appdb.*`**，不要 `ON *.*`
+
+`'%'` 在生产上一般不允许，能确定来源就写死网段：`'migrator'@'172.18.0.%'`。
+
+---
+
 ## 两个必踩的坑，提前处理
 
 ### 坑 1：MySQL 8.0 的认证插件
@@ -157,8 +200,8 @@ MySQL 8.0 默认 `caching_sha2_password`，老版本 `libmysqlclient`（pgloader
 ```sql
 -- 迁移专用账号，临时改用 mysql_native_password
 CREATE USER 'migrator'@'%' IDENTIFIED WITH mysql_native_password BY 'xxx';
-GRANT SELECT, SHOW VIEW, TRIGGER, LOCK TABLES, PROCESS, RELOAD
-  ON appdb.* TO 'migrator'@'%';
+GRANT SELECT, SHOW VIEW, TRIGGER, EVENT, LOCK TABLES, PROCESS, RELOAD,
+      REPLICATION CLIENT ON `appdb`.* TO 'migrator'@'%';
 FLUSH PRIVILEGES;
 ```
 

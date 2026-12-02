@@ -5,6 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 source ./00_env.sh
+preflight pg
 
 TPL="$(pwd)/04_fix.sql"
 RUNTIME="$WORKDIR/04_fix.runtime.sql"
