@@ -78,7 +78,7 @@ qc "SELECT VERSION(), @@sql_mode, @@character_set_server, @@collation_server,
   | awk -F'\t' '{
       print "MySQL 版本            : " $1
       print "sql_mode              : " $2
-      print "字符集/排序规则        : " $3 " / " $4
+      print "字符集/排序规则(服务端默认): " $3 " / " $4
       print "lower_case_table_names: " $5 "   (0=表名大小写敏感, 1=不敏感)"
       print "time_zone             : " $6
       print "max_allowed_packet    : " $7
@@ -158,20 +158,44 @@ if [[ "${n_cs:-0}" -gt 0 ]]; then
 else
   say "      [OK] 全部 utf8mb4，中文/emoji 无截断风险"
 fi
-# _ci = case insensitive，_ai = accent insensitive。PG 的 text 比较是二进制精确比较，
-# 这两者在 PG 里都不成立 —— 唯一约束和等值查询的行为会变，必须提前确认。
-if qc "SELECT table_collation FROM information_schema.tables
-       WHERE table_schema='$SRC_DB' AND table_type='BASE TABLE'
-       LIMIT 1" | grep -qE '_(ci|ai_ci)$'; then
-  say "      [!] 排序规则是 _ci/_ai_ci（大小写、重音不敏感），PG 的 text 比较是敏感的："
-  say "          WHERE email='A@B.com' 在 MySQL 能命中 a@b.com，在 PG 命中不了。"
-  say "          对策：对这类列建 lower() 唯一索引，或启用 citext 扩展改列类型。"
+# _ci = case insensitive，_ai = accent insensitive；_bin = 按码点比较。
+# 只有 _ci/_ai_ci 会在 PG 里改变等值语义；_bin 反而与 PG 一致，但 ORDER BY
+# 的顺序仍可能变（PG 默认库常用 en_US.UTF-8，按语言规则排序而非码点序）。
+COLL=$(qc "SELECT table_collation FROM information_schema.tables
+           WHERE table_schema='$SRC_DB' AND table_type='BASE TABLE'
+           GROUP BY table_collation ORDER BY COUNT(*) DESC LIMIT 1" | head -1 | cut -f1)
+n_coll=$(qc "SELECT COUNT(DISTINCT table_collation) FROM information_schema.tables
+             WHERE table_schema='$SRC_DB' AND table_type='BASE TABLE'")
+if [[ "${n_coll:-0}" -gt 1 ]]; then
+  say "      [!] 表级排序规则不统一（$n_coll 种），上面分布为准，混用会让 JOIN 比较报错"
 fi
+case "${COLL:-}" in
+  *_bin)
+    say "      [OK] 主排序规则 $COLL 按字节/码点比较，与 PG 的精确比较语义一致："
+    say "          WHERE email='A@B.com' 两边都不会命中 a@b.com，不需要 lower() 索引或 citext。"
+    say "      [!] 但 ORDER BY 的顺序会变：PG 库默认 en_US.UTF-8 按语言规则排序，"
+    say "          大小写混排、标点权重都与码点序不同。若应用按名称排序并做游标翻页，"
+    say "          顺序变化会导致翻页丢行或重复。建库时对齐成码点序最稳："
+    say "          createdb -E UTF8 -T template0 --locale=C.UTF-8 appdb"
+    say "          （或 LC_COLLATE 'C' LC_CTYPE 'en_US.UTF-8'，排序效果等价、大小写折叠更好）"
+    say "          若已经建成 en_US.UTF-8，排序就与源库不同，翻页类查询要复核。"
+    say "          注: MySQL 的 _bin 是 PAD SPACE（'a'='a ' 为真），PG 为假，"
+    say "              若唯一索引依赖尾随空格去重，迁完会出现原本冲突的两行都存下来。"
+    ;;
+  *_ci|*_ai_ci)
+    say "      [!] 排序规则是 _ci/_ai_ci（大小写、重音不敏感），PG 的 text 比较是敏感的："
+    say "          WHERE email='A@B.com' 在 MySQL 能命中 a@b.com，在 PG 命中不了。"
+    say "          对策：对这类列建 lower() 唯一索引，或启用 citext 扩展改列类型。"
+    ;;
+  *)
+    [[ -n "${COLL:-}" ]] && say "      [i] 主排序规则 $COLL，PG 侧比较行为需按此核对"
+    ;;
+esac
 
 # 4.4 分区表
 n_part=$(qc "SELECT COUNT(DISTINCT table_name) FROM information_schema.partitions
              WHERE table_schema='$SRC_DB' AND partition_name IS NOT NULL")
-say "分区表: $n_part 张（pgloader 会把分区表压平成普通表，需手工重建为 PG 声明式分区）"
+say "分区表: ${n_part:-0} 张（pgloader 会把分区表压平成普通表，需手工重建为 PG 声明式分区）"
 
 # 4.5 零日期
 #
@@ -251,11 +275,14 @@ say ""
 say "---- tinyint(1) 布尔映射 ----"
 say "说明: pgloader 把 tinyint(1) 转成 boolean，只容得下 0/1；"
 say "      若该列实际有 0/1/2/3（状态、类型），加载会失败，需显式 CAST 成 smallint。"
-qc "SELECT table_name, column_name
-    FROM information_schema.columns
-    WHERE table_schema='$SRC_DB'
-      AND data_type='tinyint' AND column_type LIKE 'tinyint(1)%'
-    ORDER BY table_name, ordinal_position" > "$OUTDIR/tinyint1_columns.tsv"
+qc "SELECT c.table_name, c.column_name,
+           ROUND((t.data_length + t.index_length) / 1024 / 1024) AS mb
+      FROM information_schema.columns c
+      JOIN information_schema.tables  t
+        ON t.table_schema = c.table_schema AND t.table_name = c.table_name
+     WHERE c.table_schema='$SRC_DB'
+       AND c.data_type='tinyint' AND c.column_type LIKE 'tinyint(1)%'
+     ORDER BY mb DESC, c.table_name, c.ordinal_position" > "$OUTDIR/tinyint1_columns.tsv"
 n_t1=$(wc -l < "$OUTDIR/tinyint1_columns.tsv" | tr -d ' ')
 
 if [[ "$n_t1" -eq 0 ]]; then
@@ -264,15 +291,32 @@ else
   say "      发现 $n_t1 个 tinyint(1) 列: out/tinyint1_columns.tsv"
   awk -F'\t' '{printf "SELECT \047%s.%s\047 AS col, SUM(CASE WHEN `%s` NOT IN (0,1) THEN 1 ELSE 0 END) AS bad, MAX(`%s`) AS mx FROM `%s`;\n", $1, $2, $2, $2, $1}' \
     "$OUTDIR/tinyint1_columns.tsv" > "$OUTDIR/check_tinyint1.sql"
-  # 逗号只在条目之间，末条不带 —— 粘到 CAST 段末尾时不会留下多余逗号
-  awk -F'\t' '{a[n++] = $1 "." $2}
-    END { for (i = 0; i < n; i++) printf "%s      column %s to smallint", (i ? ",\n" : "\n"), a[i]; print "" }' \
-    "$OUTDIR/tinyint1_columns.tsv" > "$OUTDIR/tinyint1_cast.txt"
+  # 全部注释掉：整份粘进 CAST 段是无操作，只有确认 bad>0 的行才手工放开。
+  # 全放开会把真布尔列写成 smallint，应用侧读写直接类型不匹配。
+  awk -F'\t' '{a[n++] = $1 "." $2; mb[n-1] = $3}
+    END {
+      print "-- tinyint(1) -> smallint 候选清单（全部注释，只放开校验 bad>0 的行）"
+      print "-- 1) 跑校验: mysql --defaults-extra-file=<my.cnf> -N -B <db> < out/check_tinyint1.sql | awk -F\"\\t\" \047$2+0>0\047"
+      print "-- 2) 只把 bad>0 的行取消注释，粘到 pgloader/mysql2pg.load 的 CAST 段末尾"
+      print "-- 3) bad=0 的是真布尔，保持 boolean —— 放开成 smallint 会让应用读写失败"
+      print "-- 4) 只放开一行且位于 CAST 段末尾时，删掉行尾逗号"
+      print "--"
+      for (i = 0; i < n; i++)
+        printf "--      column %s to smallint%s   -- %sMB\n", a[i], (i < n - 1 ? "," : ""), mb[i]
+    }' "$OUTDIR/tinyint1_columns.tsv" > "$OUTDIR/tinyint1_cast.txt"
+  # 大表上的列要单独提示成本，别默认去全表扫
+  big_t1=$(awk -F'\t' '$3+0 > 2000' "$OUTDIR/tinyint1_columns.tsv" | wc -l | tr -d ' ')
   say "      逐列校验 SQL: out/check_tinyint1.sql（bad > 0 的列不能转 boolean）"
   say "        mysql --defaults-extra-file=$MYCNF -N -B $SRC_DB \\"
   say "          < $OUTDIR/check_tinyint1.sql | awk -F'\t' '\$2+0>0'"
-  say "      确认非布尔的列后，把 out/tinyint1_cast.txt 里对应行粘到"
-  say "      pgloader/mysql2pg.load 的 CAST 段（自定义规则优先于默认规则）"
+  if [[ "${big_t1:-0}" -gt 0 ]]; then
+    say "      [!] 其中 $big_t1 个列在 >2000MB 的表上，校验 SQL 会各扫一遍全表"
+    awk -F'\t' '$3+0 > 2000 {printf "          %s.%s  %sMB\n", $1, $2, $3}' \
+      "$OUTDIR/tinyint1_columns.tsv" | head -6 | tee -a "$R"
+  fi
+  say "      候选 CAST 片段: out/tinyint1_cast.txt（默认全部注释，放开才生效）"
+  say "      注意: 若全部 bad=0，说明这些是 GORM 的 bool 映射，让它转 boolean 即可，"
+  say "            不要为了\"统一\"改成 smallint"
 fi
 
 say ""

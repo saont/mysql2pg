@@ -143,12 +143,19 @@ chmod +x *.sh
 
 ./01_assess.sh               # ① 体检（交互输入连接参数）—— 先看报告，阻断级问题全关掉再往下走
 ./02_dump.sh                 # ② 备份（出事先能回原点）
-./03_load.sh --dry-run       # ③ 空跑，只验证连接和转换规则
-./03_load.sh --fresh         # ③ 正式加载（首次/重灌用 --fresh）
+
+# ③ 加载，两种开局，按「schema 由谁定义」选一种
+./03_load.sh --dry-run       #    空跑，只验证连接和转换规则（两种开局都要先跑）
+./03_load.sh --fresh         #  A. pgloader 自己建表（应用没有 PG schema 时）
+./03_load.sh --data-only     #  B. 表由应用建好，只灌数据（推荐，见下方路径说明）
+
 ./04_fix.sh                  # ④ 序列修正 + NOT NULL 还原 + 触发器
 ./05_verify.sh               # ⑤ 校验，必须 0 张异常
 ./06_cutover.sh              # ⑥ 割接前的最后一道门禁
 ```
+
+> `--data-only` 会先核对源库每张表在目标库是否都有对应，缺表会列出来让你确认；
+> 目标 `public` 为空时直接拒绝执行，避免灌进一个不存在的 schema。
 
 每一步都会把输出同时打到屏幕和 `work/log/`。**不要跳过 ①**，跳过等于把事故留到割接当天。
 
@@ -168,26 +175,40 @@ psql -c "INSERT INTO <table> DEFAULT VALUES RETURNING id;"
 
 | 路径 | 适用 | 优点 | 缺点 |
 |---|---|---|---|
-| **A. pgloader 直连**（默认） | schema 不复杂、无大量存储过程 | 一条命令搞定，自动建表/索引/外键 | 视图/触发器/存储过程**完全不迁**；报错信息不友好；项目维护活跃度低 |
-| **B. DDL 手写 + `02_dump.sh --tsv` + COPY** | schema 复杂、要精细控制、要保留注释和分区 | 完全可控，出错能定位到行 | 工作量大，需要人写 DDL |
-| **C. 托管服务**（阿里云 DTS / AWS DMS / 腾讯云 DTS） | 有预算、要求不停机、含增量 | 全量+增量一体，有可视化监控 | 收费；跨云/自建机房可能不适用 |
+| **A. pgloader 建表 + 灌数据** | 应用没有 PG 迁移脚本，schema 只能靠猜 | 一条命令搞定，自动建表/索引/外键 | 类型由 pgloader 推断（`tinyint(1)`→`boolean`、`json`→`jsonb`）；视图/触发器/存储过程**完全不迁** |
+| **B. 应用建表 + `--data-only`**（应用支持 PG 时首选） | Cloudreve v4、多数 Go/GORM 项目 | 类型由应用 migration 权威定义，提升版本时不会因 schema 不一致崩 | 要先让应用跑完一次 migration，列名/枚举要核对 |
+| **C. DDL 手写 + `02_dump.sh --tsv` + COPY** | schema 复杂、要精细控制、要保留注释和分区 | 完全可控，出错能定位到行 | 工作量大，需要人写 DDL |
+| **D. 托管服务**（阿里云 DTS / AWS DMS / 腾讯云 DTS） | 有预算、要求不停机、含增量 | 全量+增量一体，有可视化监控 | 收费；跨云/自建机房可能不适用 |
 
-**实践建议**：先跑 A，把 `04_fix.sql` 的 WARNING 和 `05_verify.sh` 的差异清单当成"还需要手工补什么"的待办列表，再决定要不要转 B。
+路径 B 的完整流程：
 
-> **如果应用本身支持 PostgreSQL（Cloudreve v4、多数 Go/GORM 项目都属于这类），优先让应用自己建表。**
-> 把库指到空的 PG 上启动一次，让它的 migration 跑完，再用 `pgloader --with "data only"`
-> 只灌数据。这样 `bool`/`jsonb`/`timestamptz`/枚举这些类型由应用自己定义，不用靠 pgloader 猜；
-> 代价是要手工对齐列名和类型，个别列加 `column t.c to <应用类型>` 覆盖。
-> 路径 A 的 pgloader 建表适合"应用没有 PG 迁移脚本、也没人维护 schema"的情况。
+```bash
+# 1. 空 PG 库，把应用指过去启动一次，让它跑完自带 migration
+#    Cloudreve v4: CR_CONF_Database.Type=postgres  （配置文件或环境变量均可）
+# 2. 把这份 schema 留档，它是后续所有问题的判据
+pg_dump --schema-only -n public cloudreve_v4 > /tmp/pg_schema.sql
+# 3. 清空业务数据（保留表结构），只灌数据
+./03_load.sh --dry-run --data-only
+./03_load.sh --data-only --extra-cast work/out/tinyint1_cast.txt
+```
 
-> pgloader 自 2021 年后基本停更（原作者过世，社区维护）。功能稳定但**不要指望它修 bug**，卡住就转 B 或 C。
+> 注意 `--data-only` **不会**关掉 CAST 规则：pgloader 仍按源列类型做转换。
+> 所以应用定义成 `boolean` 的列要保住默认规则，定义成 `smallint`/`integer` 的列必须
+> 显式 `column t.c to ...` 覆盖，否则会被按 `tinyint(1)` 转成布尔。
+
+**实践建议**：先跑 A 的空跑（`--dry-run`），把 `04_fix.sql` 的 WARNING 和 `05_verify.sh` 的差异清单当成"还需要手工补什么"的待办列表；应用支持 PG 的话直接走 B。
+
+> pgloader 自 2021 年后基本停更（原作者过世，社区维护）。功能稳定但**不要指望它修 bug**，卡住就转 C 或 D。
 
 ---
 
 ## PG 侧准备（别漏，会白跑一次）
 
 ```bash
-# 1. 建库（注意编码必须是 UTF8，排序规则影响大小写/中文排序）
+# 1. 建库
+#    -E UTF8 必须；排序规则决定 ORDER BY 的顺序，一旦建错只能重建库
+#    源库是 utf8mb4_bin（Cloudreve / GORM 默认）→ 用 C.UTF-8（码点序，与 _bin 对齐）
+#    源库是 _ci（大小写不敏感）→ 排序差异不影响查询，但等值比较会变敏感，见坑 4
 createuser -P migrator
 createdb -O migrator -E UTF8 -T template0 --locale=C.UTF-8 appdb
 
@@ -292,27 +313,56 @@ type tinyint to boolean when (= 1 precision) using tinyint-to-boolean
 既用来存布尔（`is_admin`、`deleted`），也常被拿来存状态码（`status` 存 0/1/2/3）。
 后者会在加载时报 `invalid input syntax for type boolean`，或者丢掉前导位。
 
-`01_assess.sh` 现在会扫出所有 `tinyint(1)` 列并生成两个文件：
+`01_assess.sh` 会扫出所有 `tinyint(1)` 列并生成两个文件：
 
 ```bash
 # 逐个列检查是否存在 0/1 之外的值（bad > 0 的列不能当布尔）
 mysql --defaults-extra-file=work/.my.cnf -N -B <库名> \
   < work/out/check_tinyint1.sql | awk -F'\t' '$2+0>0'
-
-# 确认不是布尔的列，把对应行粘进 pgloader/mysql2pg.load 的 CAST 段末尾
-cat work/out/tinyint1_cast.txt
 ```
+
+`work/out/tinyint1_cast.txt` 是现成的 `column t.c to smallint` 片段，但**默认全部注释着**：
 
 ```text
-CAST
-     type datetime to timestamp ...,
-     type json to jsonb,
-     type set to text,
-     column tasks.status to smallint,
-     column nodes.type to smallint
+-- tinyint(1) -> smallint 候选清单（全部注释，只放开校验 bad>0 的行）
+--
+--      column audit_logs.is_success to smallint,   -- 17011MB
+--      column files.is_public to smallint,   -- 10437MB
+--      column users.is_admin to smallint,   -- 10MB
 ```
 
-自定义规则**优先于**默认规则匹配，所以写在这里就覆盖掉了 `boolean` 判定。
+**只把 `bad > 0` 的那几行去掉行首 `--`**，然后整份传进去即可，注释行会被跳过：
+
+```bash
+./03_load.sh --data-only --extra-cast work/out/tinyint1_cast.txt
+```
+
+全部注释时这个参数是**无操作**，所以先跑再挑也行。
+
+> **不要把 27 行全放开。** `bool` 在 MySQL 里就是 `tinyint(1)`，改成 `smallint` 后
+> 应用读出来是 `smallint` 而 Go 结构体等的是 `bool`，`Scan` 直接失败 —— 表现为
+> 登录、列表页大面积报错。`bad = 0` 的列一律保持 `boolean`。
+> 自定义规则**优先于**默认规则匹配，写在 CAST 段里才覆盖得掉 `boolean` 判定。
+
+---
+
+### 坑 4：排序规则 `_bin` / `_ci` 决定大小写行为，也决定翻页顺序
+
+`01_assess.sh` 现在报的是**表级** `table_collation`，不是服务端默认值 —— 后者往往是
+没人动过的 `utf8mb3_general_ci`，而表上由建表语句/ORM 显式指定了别的，看错一层结论就反了。
+
+| 源库排序规则 | PG 侧等值比较 | 需要做什么 |
+|---|---|---|
+| `utf8mb4_bin` | 与 PG 一致（精确比较），`'A@B.com'` 查不到 `'a@b.com'` | 不用改。但要确认建库排序规则是码点序，否则 `ORDER BY` 结果不同 |
+| `utf8mb4_general_ci` 等 `_ci`/`_ai_ci` | 变敏感，原本命中的查不到 | 对邮箱/用户名建 `lower()` 唯一索引，或装 `citext` 改列类型 |
+
+两个容易被忽略的点：
+
+- **`ORDER BY` 顺序会变。** `utf8mb4_bin` 是码点序（`Z` < `a`），PG 建成 `en_US.UTF-8`
+  则按语言规则排（大小写混排）。如果应用用「按名称排序 + 游标翻页」，顺序变了会
+  丢行或重复，且只在大数据量翻页时才暴露。建库用 `--locale=C.UTF-8` 可对齐。
+- **尾随空格。** MySQL 的 `_bin` 是 PAD SPACE（`'a' = 'a '` 为真），PG 为假。
+  若唯一索引依赖这一点去重，迁完会发现原本冲突的两行都存下来了。
 
 ---
 
