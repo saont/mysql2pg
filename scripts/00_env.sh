@@ -44,7 +44,10 @@ _mycnf_val() {
   printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
 }
 
-cat > "$MYCNF" <<EOF
+# 生成凭据文件并重建命令数组。
+# 交互式改了 SRC_* 之后必须重新调用一次，否则 mysql 还在用旧密码。
+_rebuild_mysql_client() {
+  cat > "$MYCNF" <<EOF
 [client]
 host=$(_mycnf_val "$SRC_HOST")
 port=$(_mycnf_val "$SRC_PORT")
@@ -53,11 +56,13 @@ password=$(_mycnf_val "$SRC_PASS")
 default-character-set=utf8mb4
 connect-timeout=30
 EOF
-chmod 600 "$MYCNF"
+  chmod 600 "$MYCNF"
+  export MYSQL=(mysql "--defaults-extra-file=${MYCNF}" --default-character-set=utf8mb4)
+  export MYSQLDUMP=(mysqldump "--defaults-extra-file=${MYCNF}")
+}
 
 export MYCNF
-export MYSQL=(mysql "--defaults-extra-file=${MYCNF}" --default-character-set=utf8mb4)
-export MYSQLDUMP=(mysqldump "--defaults-extra-file=${MYCNF}")
+_rebuild_mysql_client
 
 # ---------- PostgreSQL 客户端封装 ----------
 export PGHOST="$DST_HOST"
@@ -86,6 +91,115 @@ require_bin() {
   for b in "$@"; do
     command -v "$b" >/dev/null 2>&1 || { echo "缺少依赖: $b" >&2; exit 1; }
   done
+}
+
+# ---------- 交互式输入连接参数 ----------
+# 供步骤脚本在启动时调用：默认值取当前变量（可能来自 00_env.local.sh），
+# 回车即沿用，密码不回显。非交互环境（管道、cron、CI）自动跳过，
+# 避免 read 卡住或读到 EOF 把参数清空。
+
+# 把值写成可被 shell 安全读取的单引号字符串
+_sh_quote() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+
+# 单独抽出来，便于测试时替换成固定返回 0
+_have_tty() { [[ -t 0 ]]; }
+
+_ask() {   # _ask 提示语 变量名   —— 回车沿用当前值
+  local hint="$1" var="$2" cur="${!2:-}" input
+  # 提示用 printf 打印而不是 read -p：read -p 在非终端输入下会被 bash 丢弃，
+  # 导致日志/回放里只剩答案没有提问。
+  printf '  %s [%s]: ' "$hint" "${cur:-空}"
+  read -r input
+  printf -v "$var" '%s' "${input:-$cur}"
+}
+
+_ask_pass() {   # 密码单独处理：不回显，回车沿用已有值
+  local input
+  if [[ -n "${SRC_PASS:-}" ]]; then
+    printf '  密码 [已设置，回车沿用；输入 - 表示无密码]: '
+    read -r -s input; echo
+    case "$input" in
+      "")   ;;                                  # 沿用
+      "-")  SRC_PASS="" ;;                      # 显式清空
+      *)    SRC_PASS="$input" ;;
+    esac
+  else
+    printf '  密码（不回显，无密码直接回车）: '
+    read -r -s input; echo
+    SRC_PASS="$input"
+  fi
+}
+
+prompt_mysql_conn() {   # prompt_mysql_conn [--force]
+  local force="${1:-}" ans
+  _have_tty || return 0          # 非交互环境不提问
+  # 已经有完整配置时，默认沿用，只反问一次，避免每次都要连按 5 个回车
+  if [[ "$force" != "--force" && -n "${SRC_USER:-}" && -n "${SRC_PASS:-}" && -n "${SRC_DB:-}" ]]; then
+    printf '\n当前源库连接: %s@%s:%s/%s  密码已设置\n' \
+      "$SRC_USER" "$SRC_HOST" "$SRC_PORT" "$SRC_DB"
+    printf '  直接使用这组参数？[Y/n] '
+    read -r ans
+    [[ -z "$ans" || "$ans" =~ ^[Yy] ]] && return 0
+  fi
+
+  printf '\n请输入源库 MySQL 连接参数（回车沿用方括号内的值）:\n'
+  _ask "主机" SRC_HOST
+  _ask "端口" SRC_PORT
+  _ask "用户" SRC_USER
+  _ask_pass
+  _ask "库名" SRC_DB
+
+  # 端口必须是数字，否则 mysql 客户端会报难以理解的内核错误
+  [[ "$SRC_PORT" =~ ^[0-9]+$ ]] || { echo "  [X] 端口必须是数字: $SRC_PORT" >&2; exit 1; }
+  [[ -n "$SRC_DB" ]] || { echo "  [X] 库名不能为空" >&2; exit 1; }
+
+  _rebuild_mysql_client      # 凭据文件必须重写，否则还是旧值
+  echo "  参数已更新"
+}
+
+_mysql_probe() { "${MYSQL[@]}" -N -B -e 'SELECT 1' "$SRC_DB" </dev/null >/dev/null 2>&1; }
+
+# 校验能否连上，失败则允许改参数重试（比退出后重跑一遍省事）
+prompt_mysql_until_ok() {
+  local ask
+  if ! _have_tty; then
+    preflight_mysql
+    return 0
+  fi
+  while :; do
+    if _mysql_probe; then
+      printf '  \033[32m连接成功\033[0m  %s@%s:%s/%s\n' "$SRC_USER" "$SRC_HOST" "$SRC_PORT" "$SRC_DB"
+      return 0
+    fi
+    # 放进子 shell：preflight 内部 exit 只会结束子 shell，好让这里继续循环
+    ( preflight_mysql ) || true
+    printf '  重新输入参数再试？[Y/n] '
+    read -r ask
+    [[ -n "$ask" && ! "$ask" =~ ^[Yy] ]] && exit 1
+    prompt_mysql_conn --force
+  done
+}
+
+# 把当前 SRC_* 写进 00_env.local.sh，下次免输。
+# 只替换 SRC_ 开头的行，DST_* 与其它自定义配置原样保留。
+save_mysql_conn() {
+  local f="${_ENV_DIR}/00_env.local.sh" tmp
+  tmp="$(mktemp)"
+  if [[ -f "$f" ]]; then
+    grep -vE '^[[:space:]]*(export[[:space:]]+)?SRC_[A-Za-z0-9_]*=' "$f" > "$tmp" || true
+  fi
+  {
+    echo ""
+    echo "# 由 01_assess.sh --save 写入  $(date '+%F %T')"
+    printf 'export SRC_HOST=%s\n' "$(_sh_quote "$SRC_HOST")"
+    printf 'export SRC_PORT=%s\n' "$(_sh_quote "$SRC_PORT")"
+    printf 'export SRC_USER=%s\n' "$(_sh_quote "$SRC_USER")"
+    printf 'export SRC_PASS=%s\n' "$(_sh_quote "$SRC_PASS")"
+    printf 'export SRC_DB=%s\n'   "$(_sh_quote "$SRC_DB")"
+  } >> "$tmp"
+  mv "$tmp" "$f"
+  chmod 600 "$f"
+  echo "  连接参数已保存到 $f（权限 600，已在 .gitignore 中）"
 }
 
 # ---------- 连通性预检 ----------

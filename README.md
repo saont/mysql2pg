@@ -50,6 +50,52 @@ apt-get install -y mysql-client postgresql-client pgloader
 
 ### 1. 配置连接
 
+**方式 A：交互输入（推荐，只覆盖源库）**
+
+```bash
+cd mysql2pg/scripts
+chmod +x *.sh
+./01_assess.sh
+```
+
+终端里会逐项问主机/端口/用户/密码/库名，方括号内是当前值，**回车沿用**，密码不回显。
+连不上会打印诊断原因为什么（是授权 host 不匹配还是密码错），并允许改参数重试，不用退出重跑。
+
+```
+请输入源库 MySQL 连接参数（回车沿用方括号内的值）:
+  主机 [127.0.0.1]: 10.0.0.11
+  端口 [3306]:
+  用户 [migrator]:
+  密码（不回显，无密码直接回车）:
+  库名 [appdb]:
+  连接成功  migrator@10.0.0.11:3306/appdb
+```
+
+加上 `--save` 会把这次输入写进 `00_env.local.sh`（权限 600），下次免输：
+
+```bash
+./01_assess.sh --save
+```
+
+| 选项 | 作用 |
+|---|---|
+| 不带参数 | 交互输入；已有完整配置时只反问一次「直接使用？」 |
+| `--save` | 把使用的参数写入 `00_env.local.sh`，后续脚本共用 |
+| `--no-prompt` | 不提问，直接用配置文件（cron / CI / 管道场景） |
+| `-h` | 帮助 |
+
+> 没有终端（重定向、管道、cron）时自动按 `--no-prompt` 处理，不会卡在输入上。
+
+**交互只问源库这一半** —— `02_dump`/`03_load`/`04_fix`/`05_verify`/`06_cutover` 还要连
+PostgreSQL，那些参数仍从 `00_env.local.sh` 读。所以第一次用交互模式时，建议：
+
+```bash
+./01_assess.sh --save     # 源库参数落盘
+vim 00_env.local.sh       # 再补 DST_HOST/DST_USER/DST_PASS/DST_DB 四行
+```
+
+**方式 B：手写配置文件**
+
 ```bash
 cd mysql2pg/scripts
 cp 00_env.sh 00_env.local.sh
@@ -83,7 +129,7 @@ vim 00_env.local.sh          # 只需改最上面两个区块的连接信息
 ```bash
 chmod +x *.sh
 
-./01_assess.sh               # ① 体检 —— 先看报告，把"阻断级问题"全部关掉再往下走
+./01_assess.sh               # ① 体检（交互输入连接参数）—— 先看报告，阻断级问题全关掉再往下走
 ./02_dump.sh                 # ② 备份（出事先能回原点）
 ./03_load.sh --dry-run       # ③ 空跑，只验证连接和转换规则
 ./03_load.sh --fresh         # ③ 正式加载（首次/重灌用 --fresh）

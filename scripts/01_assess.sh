@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # ============================================================
 # 01_assess.sh —— 迁移前源库体检
+# 用法:
+#   ./01_assess.sh              终端交互输入源库连接参数（回车沿用当前值）
+#   ./01_assess.sh --save       交互输入后把参数写入 00_env.local.sh
+#   ./01_assess.sh --no-prompt  不提问，直接用配置文件（cron/CI）
 # 产出:
 #   out/assess_report.txt        人读报告
 #   out/no_pk_tables.txt         无主键表（迁移致命项）
@@ -13,9 +17,45 @@
 # ============================================================
 set -euo pipefail
 cd "$(dirname "$0")"
+
+# ---------- 参数 ----------
+NO_PROMPT=0
+SAVE_CONN=0
+for a in "$@"; do
+  case "$a" in
+    --no-prompt|-y) NO_PROMPT=1 ;;
+    --save)         SAVE_CONN=1 ;;
+    -h|--help)
+      cat <<'USAGE'
+用法: ./01_assess.sh [选项]
+
+  不带参数      终端下交互输入源库连接参数，方括号内为当前值，回车沿用
+  --no-prompt   不提问，直接用 00_env.sh / 00_env.local.sh 的配置（cron/CI）
+  --save        把本次使用的参数写进 00_env.local.sh（下次免输，权限 600）
+  -h, --help    显示本帮助
+
+没有终端（管道、cron）时自动按 --no-prompt 处理。
+USAGE
+      exit 0 ;;
+    *) echo "未知参数: $a （-h 查看帮助）" >&2; exit 2 ;;
+  esac
+done
+
 source ./00_env.sh
 require_bin mysql mysqldump
-preflight mysql
+
+if [[ "$NO_PROMPT" -eq 1 ]]; then
+  preflight mysql
+else
+  prompt_mysql_conn          # 非终端环境内部直接返回
+  prompt_mysql_until_ok      # 连不上可改参数重试
+fi
+
+# 注意用 if 而不是 [[ ]] && cmd：后者条件为假时返回 1，
+# 在 set -e 下会把脚本直接终止。
+if [[ "$SAVE_CONN" -eq 1 && -n "${SRC_DB:-}" ]]; then
+  save_mysql_conn
+fi
 
 R="$OUTDIR/assess_report.txt"
 : > "$R"
