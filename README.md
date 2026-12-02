@@ -58,6 +58,26 @@ vim 00_env.local.sh          # 只需改最上面两个区块的连接信息
 
 `00_env.local.sh` 已在 `.gitignore` 中，可以放心写真实密码；`00_env.sh` 是纳入版本管理的默认值模板，不要往里填密码。
 
+> **从旧版本升级时注意**：不要把旧的 `00_env.local.sh` 整份拷到新目录。它是旧版
+> `00_env.sh` 的**完整拷贝**，末尾那段"加载本地覆盖"没有哨兵，放回去会重新触发
+> 自递归段错误。正确做法是只写需要覆盖的变量：
+>
+> ```bash
+> cat > 00_env.local.sh <<'EOF'
+> SRC_HOST=10.0.0.11
+> SRC_USER=migrator
+> SRC_PASS='***'
+> SRC_DB=appdb
+> DST_HOST=10.0.0.12
+> DST_USER=postgres
+> DST_PASS='***'
+> DST_DB=appdb
+> EOF
+> chmod 600 00_env.local.sh
+> ```
+>
+> 因为 `00_env.sh` 里全是 `${VAR:-默认值}` 写法，没写的变量自动落回默认值。
+
 ### 2. 依次执行
 
 ```bash
