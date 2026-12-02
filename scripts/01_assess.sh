@@ -12,6 +12,8 @@
 #   out/enum_columns.tsv         ENUM/SET 列
 #   out/on_update_columns.tsv    ON UPDATE CURRENT_TIMESTAMP 列（PG 需触发器）
 #   out/zero_dates.tsv           零日期分布（PG 直接报错）
+#   out/zd_candidates.tsv        全部日期列及所属表体积（分档依据）
+#   out/zero_dates_big.sql       大表的零日期检查 SQL（未自动执行）
 #   out/var_columns.tsv          变长字符列（varchar 超长会截断/报错）
 #   out/generated_on_update_triggers.sql  可直接执行的触发器补丁
 # ============================================================
@@ -21,10 +23,12 @@ cd "$(dirname "$0")"
 # ---------- 参数 ----------
 NO_PROMPT=0
 SAVE_CONN=0
+ZD_DEEP=0
 for a in "$@"; do
   case "$a" in
     --no-prompt|-y) NO_PROMPT=1 ;;
     --save)         SAVE_CONN=1 ;;
+    --deep)         ZD_DEEP=1 ;;
     -h|--help)
       cat <<'USAGE'
 用法: ./01_assess.sh [选项]
@@ -32,9 +36,11 @@ for a in "$@"; do
   不带参数      终端下交互输入源库连接参数，方括号内为当前值，回车沿用
   --no-prompt   不提问，直接用 00_env.sh / 00_env.local.sh 的配置（cron/CI）
   --save        把本次使用的参数写进 00_env.local.sh（下次免输，权限 600）
+  --deep        零日期扫描覆盖全部表（含几十 GB 的大表，每列一次全表扫，很慢）
   -h, --help    显示本帮助
 
-没有终端（管道、cron）时自动按 --no-prompt 处理。
+缺省只自动扫描 ≤2000MB 的表；大表的 SQL 生成在 out/zero_dates_big.sql，
+可用 ZD_MAX_MB=500 调整阈值。没有终端（管道、cron）时自动按 --no-prompt 处理。
 USAGE
       exit 0 ;;
     *) echo "未知参数: $a （-h 查看帮助）" >&2; exit 2 ;;
@@ -142,26 +148,70 @@ n_part=$(qc "SELECT COUNT(DISTINCT table_name) FROM information_schema.partition
 say "分区表: $n_part 张（pgloader 会把分区表压平成普通表，需手工重建为 PG 声明式分区）"
 
 # 4.5 零日期
+#
+# 这里有两个必须控住的成本：
+#   1. 拼接：paste -d 的分隔符是"字符列表"而不是整串，paste -d' UNION ALL '
+#      会按 空格/U/N/I/O/N 轮换，拼出 "'...'USELECT '...'" 这种语法错误。
+#      用 awk 显式拼，一次到位。
+#   2. 扫描：每个候选列都要全表扫一遍，几十个列在 30GB 库上就是几十次全表扫描。
+#      所以按表体积切两档：小表当场扫，大表只生成 SQL 让你自己挑时间跑。
+ZD_MAX_MB="${ZD_MAX_MB:-2000}"      # 超过该体积的表不自动扫
+ZD_DEEP="${ZD_DEEP:-0}"             # 1 = 全量扫（--deep）
+[[ "$ZD_DEEP" -eq 1 ]] && ZD_MAX_MB=999999999
+
 say ""
 say "---- 零日期扫描 (0000-00-00) ----"
-say "说明: PG 不接受零日期，pgloader 会把它们转成 NULL。以下为受影响列与行数。"
-say "      大表上该查询是全表扫描，请在从库或低峰期执行。"
+say "说明: PG 不接受零日期，pgloader 会把它们转成 NULL —— 不阻断迁移，但会改变数据语义。"
 : > "$OUTDIR/zero_dates.tsv"
-zd_sql=$(qc "
-  SELECT CONCAT('SELECT ''', table_name, '.', column_name, ''' AS col, COUNT(*) AS n FROM \`', table_name,
-                '\` WHERE CAST(\`', column_name, '\` AS CHAR) LIKE ''0000-00-00%''')
-  FROM information_schema.columns
-  WHERE table_schema='$SRC_DB'
-    AND data_type IN ('date','datetime','timestamp')
-  ORDER BY table_name, ordinal_position" | paste -sd' UNION ALL ' -)
+: > "$OUTDIR/zero_dates_big.sql"
 
-if [[ -n "${zd_sql// /}" ]]; then
-  "${MYSQL[@]}" -N -B -e "$zd_sql" "$SRC_DB" | awk -F'\t' '$2+0 > 0' \
-    | tee "$OUTDIR/zero_dates.tsv" | awk -F'\t' '{printf "      %-50s %s 行\n", $1, $2}' | tee -a "$R"
-  n_zd=$(wc -l < "$OUTDIR/zero_dates.tsv" | tr -d ' ')
-  [[ "$n_zd" -eq 0 ]] && say "      [OK] 未发现零日期"
-else
+# 一次取出所有候选列，连带所属表的体积，用于分档
+qc "SELECT c.table_name, c.column_name,
+           ROUND((COALESCE(t.data_length,0)+COALESCE(t.index_length,0))/1024/1024) AS mb,
+           CONCAT('SELECT ''', c.table_name, '.', c.column_name,
+                  ''' AS col, COUNT(*) AS n FROM \`', c.table_name,
+                  '\` WHERE CAST(\`', c.column_name, '\` AS CHAR) LIKE ''0000-00-00%''')
+    FROM information_schema.columns c
+    JOIN information_schema.tables  t
+      ON t.table_schema = c.table_schema AND t.table_name = c.table_name
+    WHERE c.table_schema='$SRC_DB'
+      AND c.data_type IN ('date','datetime','timestamp')
+    ORDER BY (COALESCE(t.data_length,0)+COALESCE(t.index_length,0)) DESC,
+             c.table_name, c.ordinal_position" > "$OUTDIR/zd_candidates.tsv"
+
+if [[ ! -s "$OUTDIR/zd_candidates.tsv" ]]; then
   say "      [OK] 无 date/datetime 列"
+else
+  ZD_SMALL_SQL="$WORKDIR/zd_small.sql"
+  awk -F'\t' -v max="$ZD_MAX_MB" -v sfile="$ZD_SMALL_SQL" -v bfile="$OUTDIR/zero_dates_big.sql" '
+    {
+      if ($3 + 0 <= max) { if (s != "") s = s " UNION ALL "; s = s $4; ns++ }
+      else               { print $4 > bfile; nb++ }
+    }
+    END { printf "%s", s > sfile; printf "%d %d\n", ns + 0, nb + 0 }
+  ' "$OUTDIR/zd_candidates.tsv" > "$WORKDIR/zd_cnt"
+  read -r n_zd_small n_zd_big < "$WORKDIR/zd_cnt"
+
+  if [[ "$n_zd_small" -gt 0 ]]; then
+    if [[ "$ZD_DEEP" -eq 1 ]]; then
+      say "      扫描全部 $n_zd_small 个列（--deep）..."
+    else
+      say "      扫描 $n_zd_small 个列（所在表 ≤ ${ZD_MAX_MB}MB）..."
+    fi
+    "${MYSQL[@]}" -N -B -e "$(cat "$ZD_SMALL_SQL")" "$SRC_DB" | awk -F'\t' '$2+0 > 0' \
+      | tee "$OUTDIR/zero_dates.tsv" | awk -F'\t' '{printf "      %-50s %s 行\n", $1, $2}' | tee -a "$R"
+    n_zd=$(wc -l < "$OUTDIR/zero_dates.tsv" | tr -d ' ')
+    [[ "$n_zd" -eq 0 ]] && say "      [OK] 已扫描的列未发现零日期"
+  fi
+
+  if [[ "$n_zd_big" -gt 0 ]]; then
+    say ""
+    say "      [!] 另有 $n_zd_big 个列位于 >${ZD_MAX_MB}MB 的表，未自动扫描（每列都要全表扫一遍）"
+    say "          SQL 已生成: out/zero_dates_big.sql，挑低峰期/从库执行："
+    say "            mysql --defaults-extra-file=$MYCNF -N -B $SRC_DB \\"
+    say "              < $OUTDIR/zero_dates_big.sql | awk -F'\t' '\$2+0>0'"
+    say "          或重跑本脚本加 --deep（全量扫，慢）"
+  fi
 fi
 
 say ""

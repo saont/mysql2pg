@@ -82,9 +82,21 @@ chmod +x *.sh
 | 不带参数 | 交互输入；已有完整配置时只反问一次「直接使用？」 |
 | `--save` | 把使用的参数写入 `00_env.local.sh`，后续脚本共用 |
 | `--no-prompt` | 不提问，直接用配置文件（cron / CI / 管道场景） |
+| `--deep` | 零日期扫描覆盖全部表，含几十 GB 的大表（每列一次全表扫，很慢） |
 | `-h` | 帮助 |
 
 > 没有终端（重定向、管道、cron）时自动按 `--no-prompt` 处理，不会卡在输入上。
+
+**零日期扫描的分档策略**：库里每张 `date/datetime` 列都要单独全表扫一遍，
+31GB 的库有几十个候选列，无脑全扫能把体检拖到几小时。所以默认只扫 **≤2000MB**
+的表，更大的表把 SQL 生成到 `out/zero_dates_big.sql`，你自己挑低峰期或从库执行：
+
+```bash
+mysql --defaults-extra-file=work/.my.cnf -N -B <库名> \
+  < work/out/zero_dates_big.sql | awk -F'\t' '$2+0>0'
+```
+
+阈值可调：`ZD_MAX_MB=500 ./01_assess.sh`；要一次扫完用 `--deep`。
 
 **交互只问源库这一半** —— `02_dump`/`03_load`/`04_fix`/`05_verify`/`06_cutover` 还要连
 PostgreSQL，那些参数仍从 `00_env.local.sh` 读。所以第一次用交互模式时，建议：
